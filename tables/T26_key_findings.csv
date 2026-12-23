@@ -1,0 +1,9 @@
+RQ,Finding,Evidence
+RQ1,"Radius, mass and period are strongly right-skewed; typical planet is small and short-period","medians: radius 2.86 R_E, mass 9.32 M_E, period 10.64 d"
+RQ2,Planetary variables are strongly interrelated (partly by definition),Spearman mass-radius rho = 0.930; period-semi-major axis rho = 0.991
+RQ3,Host-star properties are only weakly related to planet properties; stellar age shows no association,Teff-planet radius rho = 0.196; age-radius rho = -0.058; Model 3 R2 = 0.253
+RQ4,All characteristics differ across discovery methods (large effects),Kruskal-Wallis epsilon2 = 0.18 to 0.35
+RQ4,Method is associated with locale and with controversy,"Cramer's V = 0.59 (locale), 0.24 (flag)"
+RQ5,Discoveries are dominated by Kepler-era batches; planet size and distance of new discoveries shift by era,peak year 2016 (1504 planets); radius epsilon2 across eras = 0.149
+RQ6,Planets in richer systems are modestly smaller; multi-star systems are nearer and host larger planets (method-driven),pnum-radius rho = -0.25
+Sensitivity,Findings are insensitive to controversial records,max |median change| = 1.2%; max |change in rho| = 0.003
