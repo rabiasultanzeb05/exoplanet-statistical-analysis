@@ -1,6 +1,0 @@
-analysis,full_data,excluding_extremes,n_full,n_excl
-"M1 slope (log mass ~ log radius), excluding density > 22.6",2.3712084330160694,2.371110059569585,6388,6294
-"Spearman rho mass-radius, IQR-fence trimmed (raw scale)",0.9303612198658471,0.9127199712997636,6388,4427
-"Pearson r mass-radius, raw scale, IQR-fence trimmed",0.44659294367606134,0.4433966697013789,6388,4427
-"Pearson r period-semi-major axis, raw scale, IQR-fence trimmed",0.9967011509306094,0.9695047233456414,5612,4457
-"Spearman rho period-semi-major axis, IQR-fence trimmed",0.990566717311956,0.9815253730439235,5612,4457
