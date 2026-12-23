@@ -1,0 +1,10 @@
+pl_name,discoverymethod,pl_orbper,pl_orbsmax,pl_bmasse,pl_dens,pl_rade,pl_eqt,st_teff
+COCONUTS-2 b,Imaging,402000000,7506,2383.7130525,NA,NA,NA,NA
+CFHTWIR-Oph 98 b,Imaging,8040000,200,2479.0615746,NA,NA,NA,NA
+Oph 11 b,Imaging,7300000,243,4449.62,NA,NA,NA,NA
+KOI-2513.01,Transit,NA,NA,7310.053361,2000,2.80224517,NA,NA
+Kepler-245 e,Transit,NA,NA,1806.36,902,1.75,NA,NA
+Kepler-37 e,Transit,NA,NA,8.1,879,0.37,NA,NA
+KOI-55 b,Orbital Brightness Modulation,NA,0.006,NA,NA,NA,7777.78,27730
+KOI-55 c,Orbital Brightness Modulation,NA,0.0076,NA,NA,NA,6910.74,27730
+KELT-9 b,Transit,NA,0.03368,NA,NA,NA,3921,9270
