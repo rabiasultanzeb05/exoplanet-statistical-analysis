@@ -1,0 +1,641 @@
+---
+title: "Adv Stats"
+output: html_document
+date: "2026-12-17"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+```{r cars}
+summary(cars)
+```
+
+## Including Plots
+
+You can also embed plots, for example:
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
+
+
+```{r}
+# Packages used (install any that are missing; FSA/moments are replaced by rstatix/own functions)
+pkgs <- c("tidyverse","psych","corrplot","Hmisc","rstatix","car","lmtest","broom",
+          "performance","effectsize","emmeans","pROC","knitr","kableExtra","e1071","patchwork","scales")
+miss <- setdiff(pkgs, rownames(installed.packages()))
+if (length(miss)) install.packages(miss)
+invisible(lapply(pkgs, library, character.only = TRUE))
+select <- dplyr::select; filter <- dplyr::filter; recode <- dplyr::recode  # car/MASS mask these
+dir.create("figures", showWarnings = FALSE); dir.create("tables", showWarnings = FALSE)
+alpha <- 0.05
+
+```
+```{r}
+# helpers: moment-based skewness / excess kurtosis (same definitions as moments::skewness/kurtosis-3)
+skew <- function(x){x<-x[!is.na(x)]; mean((x-mean(x))^3)/mean((x-mean(x))^2)^1.5}
+kurt <- function(x){x<-x[!is.na(x)]; mean((x-mean(x))^4)/mean((x-mean(x))^2)^2-3}
+savefig <- function(p, name, w=8, h=5) ggsave(file.path("figures", paste0(name,".png")), p, width=w, height=h, dpi=300)
+savetab <- function(t, name) write_csv(as_tibble(t), file.path("tables", paste0(name,".csv")))
+theme_set(theme_minimal(base_size = 12))
+# p-value formatter for inline text
+fp <- function(p) ifelse(p < 2.2e-16, "< 2.2e-16", formatC(p, format = "e", digits = 2))
+fn <- function(x, k = 2) formatC(x, format = "f", digits = k, big.mark = ",")
+
+
+
+```
+
+```{r}
+
+## ----import-------------------------------------------------------------------
+raw <- read_csv("NASA_Exoplanets_Cleaned_Complete_Dataset.csv", show_col_types = FALSE)
+dim(raw); glimpse(raw)
+
+```
+
+```{r}
+## ----prep---------------------------------------------------------------------
+d <- raw %>%
+  mutate(disc_locale = if_else(disc_locale == "ground", "Ground", disc_locale),
+         controv = factor(pl_controv_flag, levels = c(0,1), labels = c("Not controversial","Controversial")),
+         method_grp = fct_relevel(fct_lump_min(factor(discoverymethod), min = 90, other_level = "Other methods"), "Transit", "Radial Velocity", "Microlensing", "Imaging", "Other methods"),
+         log_rade = log10(pl_rade), log_mass = log10(pl_bmasse), log_dens = log10(pl_dens),
+         log_per = log10(pl_orbper), log_sma = log10(pl_orbsmax), log_insol = log10(pl_insol + 1e-3),
+         log_teff = log10(st_teff))
+n_total <- nrow(d)
+
+
+```
+
+```{r}
+## ----overview-----------------------------------------------------------------
+var_desc <- tribble(
+ ~variable,~description,~type,
+ "pl_name","Planet name","Identifier","hostname","Host star name","Identifier",
+ "discoverymethod","Detection method","Categorical","disc_year","Year of discovery","Discrete",
+ "disc_locale","Ground / Space / Multiple","Categorical","disc_facility","Discovery facility","Categorical",
+ "pl_rade","Planet radius (Earth radii)","Continuous","pl_bmasse","Planet mass or M sin i (Earth masses)","Continuous",
+ "pl_dens","Planet bulk density (g/cm^3)","Continuous","pl_orbper","Orbital period (days)","Continuous",
+ "pl_orbsmax","Semi-major axis (AU)","Continuous","pl_orbeccen","Orbital eccentricity","Continuous",
+ "pl_eqt","Equilibrium temperature (K)","Continuous","pl_insol","Insolation flux (Earth = 1)","Continuous",
+ "st_teff","Stellar effective temperature (K)","Continuous","st_mass","Stellar mass (solar masses)","Continuous",
+ "st_rad","Stellar radius (solar radii)","Continuous","st_age","Stellar age (Gyr)","Continuous",
+ "sy_snum","Number of stars in system","Count","sy_pnum","Number of planets in system","Count",
+ "sy_dist","Distance to system (pc)","Continuous","pl_controv_flag","Controversial flag (1 = disputed status)","Binary")
+miss_tab <- tibble(variable = names(d)[1:22],
+   n_missing = map_int(d[1:22], ~sum(is.na(.x))),
+   pct_missing = round(100*n_missing/n_total, 2), n_unique = map_int(d[1:22], n_distinct)) %>%
+   left_join(var_desc, by="variable") %>% select(variable, description, type, n_missing, pct_missing, n_unique)
+savetab(miss_tab, "T01_dataset_overview_missing")
+kable(miss_tab, caption = "Table 1. Dataset overview and missing values (N = 6,473 rows)")
+cat("Rows:", nrow(raw), " Columns:", ncol(raw), " Unique planets:", n_distinct(d$pl_name), " Unique host stars:", n_distinct(d$hostname))
+
+
+
+```
+```{r}
+
+## ----missing-patterns---------------------------------------------------------
+num_vars <- c("pl_rade","pl_bmasse","pl_dens","pl_orbper","pl_orbsmax","pl_orbeccen","pl_eqt","pl_insol","st_teff","st_mass","st_rad","st_age","sy_dist")
+pat <- d %>% select(all_of(num_vars)) %>% is.na() %>% as_tibble() %>% count(across(everything()), sort = TRUE)
+cat("Distinct missingness patterns:", nrow(pat), "\nComplete cases across all 13 numeric variables:", sum(complete.cases(d[num_vars])))
+top_pat <- pat %>% slice_head(n=8) %>% mutate(across(-n, ~ifelse(.x,"missing","observed")))
+savetab(pat, "T02_missingness_patterns"); kable(top_pat, caption = "Table 2. Eight most common missingness patterns")
+# analysis-specific complete-case counts
+cc_tab <- tribble(~analysis, ~n,
+ "Mass-radius (pl_bmasse, pl_rade)", sum(complete.cases(d[c("pl_bmasse","pl_rade")])),
+ "Period-semi-major axis", sum(complete.cases(d[c("pl_orbper","pl_orbsmax")])),
+ "Eq. temp vs stellar Teff", sum(complete.cases(d[c("pl_eqt","st_teff")])),
+ "Eq. temp vs insolation", sum(complete.cases(d[c("pl_eqt","pl_insol")])),
+ "Stellar mass-radius", sum(complete.cases(d[c("st_mass","st_rad")])),
+ "Stellar age vs planet radius", sum(complete.cases(d[c("st_age","pl_rade")])),
+ "Linear model 1 (log mass ~ log radius)", sum(complete.cases(d[c("log_mass","log_rade")])),
+ "Linear model 2 (log Teq ~ ...)", sum(complete.cases(d[c("pl_eqt","st_teff","pl_orbsmax","st_rad")])))
+savetab(cc_tab,"T03_complete_case_n"); kable(cc_tab, caption = "Table 3. Available observations for selected analyses")
+
+
+
+```
+```{r}
+## ----descriptives-------------------------------------------------------------
+desc_vars <- c("pl_rade","pl_bmasse","pl_dens","pl_orbper","pl_orbsmax","pl_orbeccen","pl_eqt","pl_insol","st_teff","st_mass","st_rad","st_age","sy_dist")
+desc_tab <- map_dfr(desc_vars, function(v){ x <- d[[v]]; x <- x[!is.na(x)]
+  q <- quantile(x, c(.10,.25,.5,.75,.90))
+  tibble(variable=v, N=length(x), mean=mean(x), median=median(x), sd=sd(x), variance=var(x), min=min(x), max=max(x), range=max(x)-min(x),
+         Q1=q[2], Q3=q[4], IQR=IQR(x), P10=q[1], P90=q[5], skewness=skew(x), excess_kurtosis=kurt(x))})
+savetab(desc_tab, "T04_descriptive_statistics")
+kable(desc_tab %>% mutate(across(where(is.numeric), ~signif(.x,4))), caption = "Table 4. Descriptive statistics (all non-missing observations)")
+
+
+```
+
+```{r}
+## ----desc-log-----------------------------------------------------------------
+desc_log <- d %>% summarise(across(c(log_rade,log_mass,log_per,log_sma), list(skew=skew, kurt=kurt), .names="{.col}_{.fn}")) %>%
+  pivot_longer(everything(), names_to=c("variable","stat"), names_pattern="(.*)_(skew|kurt)") %>% pivot_wider(names_from=stat, values_from=value)
+savetab(desc_log,"T05_log_skewness"); kable(desc_log %>% mutate(across(where(is.numeric), ~round(.x,3))), caption="Table 5. Skewness and excess kurtosis after log10 transformation")
+
+```
+```{r}
+
+## ----freq---------------------------------------------------------------------
+freq <- function(df, var, ordered_cum = FALSE){
+  t <- df %>% count({{var}}, name="Frequency") %>% mutate(Percent = round(100*Frequency/sum(Frequency),2))
+  if (ordered_cum) t <- t %>% arrange({{var}}) %>% mutate(CumFreq = cumsum(Frequency), CumPercent = round(cumsum(Percent),2)) else t <- t %>% arrange(desc(Frequency))
+  t }
+f_method <- freq(d, discoverymethod); f_locale <- freq(d, disc_locale); f_flag <- freq(d, controv)
+f_year <- freq(d, disc_year, TRUE); f_snum <- freq(d, sy_snum, TRUE); f_pnum <- freq(d, sy_pnum, TRUE)
+f_fac <- freq(d, disc_facility) %>% mutate(CumFreq=cumsum(Frequency), CumPercent=round(cumsum(Percent),2))
+for (n in c("method","locale","flag","year","snum","pnum","fac")) savetab(get(paste0("f_",n)), paste0("T06_freq_",n))
+kable(f_method, caption="Table 6a. Discovery method"); kable(f_locale, caption="Table 6b. Discovery locale (6 missing shown as NA)")
+kable(f_flag, caption="Table 6c. Controversy flag"); kable(f_snum, caption="Table 6d. Stars per system"); kable(f_pnum, caption="Table 6e. Planets per system")
+kable(f_year, caption="Table 6f. Annual discoveries"); kable(head(f_fac,15), caption="Table 6g. Fifteen most productive facilities (of 73; full table in tables/)")
+
+
+
+```
+
+```{r}
+## ----uni-hist, fig.width=10, fig.height=7-------------------------------------
+hist_pair <- function(v, lab, unit){
+  p1 <- ggplot(d, aes(.data[[v]])) + geom_histogram(bins = 60, fill = "#2c7fb8", colour = "white", na.rm=TRUE) +
+    labs(x = paste0(lab, " (", unit, ")"), y = "Number of planets", title = paste(lab, "- raw scale"))
+  p2 <- ggplot(d, aes(log10(.data[[v]]))) + geom_histogram(bins = 60, fill = "#41b6c4", colour = "white", na.rm=TRUE) +
+    labs(x = paste0("log10 ", lab, " (", unit, ")"), y = "Number of planets", title = paste(lab, "- log10 scale"))
+  p1 + p2 }
+fig1 <- hist_pair("pl_rade","Planet radius","Earth radii") / hist_pair("pl_bmasse","Planet mass","Earth masses") / hist_pair("pl_orbper","Orbital period","days")
+savefig(fig1, "Fig01_hist_radius_mass_period", 10, 11); fig1
+
+
+```
+```{r}
+## ----uni-box, fig.width=10, fig.height=5--------------------------------------
+long_pl <- d %>% select(pl_rade, pl_bmasse, pl_orbper, pl_orbsmax, pl_eqt, st_teff, st_mass, st_age) %>%
+  pivot_longer(everything(), names_to="variable", values_to="value") %>% drop_na()
+fig2 <- long_pl %>% filter(variable %in% c("pl_rade","pl_bmasse","pl_orbper","pl_orbsmax")) %>%
+  ggplot(aes(variable, value)) + geom_boxplot(fill = "#a1dab4", outlier.size = .6, outlier.alpha = .4) + scale_y_log10() +
+  labs(x = NULL, y = "Value (log10 axis; units differ by variable)", title = "Boxplots of key planetary variables (log10 axis)")
+fig2b <- long_pl %>% filter(variable %in% c("pl_eqt","st_teff","st_mass","st_age"), value > 0) %>%
+  ggplot(aes(variable, value)) + geom_boxplot(fill = "#fed976", outlier.size = .6, outlier.alpha = .4) + scale_y_log10() +
+  labs(x = NULL, y = "Value (log10 axis)", title = "Boxplots of temperature, stellar mass and age")
+fig2c <- fig2 + fig2b; savefig(fig2c, "Fig02_boxplots", 11, 5); fig2c
+
+
+```
+```{r}
+
+## ----uni-bars, fig.width=10, fig.height=5-------------------------------------
+fig3 <- ggplot(f_method, aes(reorder(discoverymethod, Frequency), Frequency)) + geom_col(fill = "#2c7fb8") +
+  geom_text(aes(label = paste0(Frequency, " (", Percent, "%)")), hjust = -0.05, size = 3) + coord_flip() +
+  scale_y_continuous(expand = expansion(mult = c(0, .3))) + labs(x = NULL, y = "Number of planets", title = "Planets by discovery method")
+fig4 <- d %>% count(disc_locale) %>% mutate(disc_locale = replace_na(disc_locale, "Missing")) %>%
+  ggplot(aes(reorder(disc_locale, n), n)) + geom_col(fill = "#41b6c4") + geom_text(aes(label = n), vjust = -0.3) +
+  labs(x = NULL, y = "Number of planets", title = "Planets by discovery locale")
+savefig(fig3, "Fig03_bar_method", 9, 5); savefig(fig4, "Fig04_bar_locale", 7, 5); fig3 + fig4
+
+
+
+
+```
+```{r}
+## ----outliers-----------------------------------------------------------------
+iqr_tab <- function(v, x){ x <- x[!is.na(x)]; q1 <- quantile(x,.25); q3 <- quantile(x,.75); i <- q3-q1
+  lo <- q1-1.5*i; hi <- q3+1.5*i; n_out <- sum(x<lo | x>hi)
+  tibble(variable=v, N=length(x), Q1=q1, Q3=q3, IQR=i, lower_fence=lo, upper_fence=hi, n_outliers=n_out, pct_outliers=round(100*n_out/length(x),2)) }
+out_raw <- map_dfr(desc_vars, ~iqr_tab(.x, d[[.x]])) %>% mutate(scale="raw")
+out_log <- map_dfr(c("pl_rade","pl_bmasse","pl_orbper","pl_orbsmax","pl_dens","pl_insol"), ~iqr_tab(paste0("log10(",.x,")"), log10(d[[.x]]+ifelse(.x=="pl_insol",1e-3,0)))) %>% mutate(scale="log10")
+out_tab <- bind_rows(out_raw, out_log); savetab(out_tab, "T20_outliers_IQR")
+kable(out_tab %>% mutate(across(where(is.numeric), ~signif(.x,4))), caption="Table 20. IQR outlier screening (raw and log10 scale)")
+# Extreme records that merit scientific review (not deleted)
+extreme <- bind_rows(
+  d %>% slice_max(pl_orbper, n=3, with_ties=FALSE) %>% select(pl_name, discoverymethod, pl_orbper, pl_orbsmax, pl_bmasse),
+  d %>% slice_max(pl_dens, n=3, with_ties=FALSE) %>% select(pl_name, discoverymethod, pl_dens, pl_rade, pl_bmasse),
+  d %>% slice_max(pl_eqt, n=3, with_ties=FALSE) %>% select(pl_name, discoverymethod, pl_eqt, pl_orbsmax, st_teff))
+savetab(extreme, "T21_extreme_records_for_review"); kable(extreme %>% mutate(across(where(is.numeric), ~signif(.x,4))), caption = "Table 21. Extreme records flagged for scientific review (not deleted)")
+
+
+## ----outlier-fig, fig.width=10, fig.height=4.5--------------------------------
+fig5 <- d %>% select(log_rade, log_mass, log_per, log_sma) %>% pivot_longer(everything()) %>% drop_na() %>%
+  ggplot(aes(name, value)) + geom_boxplot(fill="#fdae6b", outlier.size=.6, outlier.alpha=.4) +
+  labs(x=NULL, y="log10 value", title="Outlier screening on the log10 scale") ; savefig(fig5,"Fig05_outliers_log"); fig5
+
+```
+```{r}
+## ----cor-pairs----------------------------------------------------------------
+cor_row <- function(x, y, lx = FALSE, ly = FALSE, label){
+  df <- tibble(x = d[[x]], y = d[[y]]) %>% drop_na(); n <- nrow(df)
+  sp <- suppressWarnings(cor.test(df$x, df$y, method="spearman", exact=FALSE)); rho <- unname(sp$estimate)
+  z <- atanh(rho); se <- sqrt((1+rho^2/2)/(n-3)); ci <- tanh(z + c(-1,1)*qnorm(.975)*se)
+  # Pearson on log10 scale needs strictly positive values; non-positive values (e.g. insolation = 0, age = 0) are excluded for Pearson only
+  dp <- df %>% filter(if (lx) x > 0 else TRUE, if (ly) y > 0 else TRUE)
+  px <- if (lx) log10(dp$x) else dp$x; py <- if (ly) log10(dp$y) else dp$y
+  pe <- cor.test(px, py, method="pearson")
+  tibble(pair=label, N=n, N_pearson=nrow(dp), spearman_rho=rho, rho_CI_low=ci[1], rho_CI_high=ci[2], spearman_p=sp$p.value,
+         pearson_r_log=unname(pe$estimate), r_CI_low=pe$conf.int[1], r_CI_high=pe$conf.int[2], pearson_p=pe$p.value) }
+cor_tab <- bind_rows(
+ cor_row("pl_bmasse","pl_rade",TRUE,TRUE,"Planet mass - radius"),
+ cor_row("pl_dens","pl_rade",TRUE,TRUE,"Planet density - radius"),
+ cor_row("pl_orbper","pl_orbsmax",TRUE,TRUE,"Orbital period - semi-major axis*"),
+ cor_row("pl_orbsmax","pl_eqt",TRUE,TRUE,"Semi-major axis - equilibrium temp.*"),
+ cor_row("pl_eqt","pl_insol",TRUE,TRUE,"Equilibrium temp. - insolation*"),
+ cor_row("st_teff","pl_eqt",TRUE,TRUE,"Stellar Teff - planet equilibrium temp.*"),
+ cor_row("st_mass","st_rad",TRUE,TRUE,"Stellar mass - stellar radius"),
+ cor_row("st_teff","pl_rade",TRUE,TRUE,"Stellar Teff - planet radius"),
+ cor_row("st_mass","pl_bmasse",TRUE,TRUE,"Stellar mass - planet mass"),
+ cor_row("st_mass","pl_orbper",TRUE,TRUE,"Stellar mass - orbital period"),
+ cor_row("st_age","pl_rade",FALSE,TRUE,"Stellar age - planet radius"),
+ cor_row("st_age","pl_orbper",FALSE,TRUE,"Stellar age - orbital period"),
+ cor_row("st_age","pl_eqt",FALSE,TRUE,"Stellar age - equilibrium temp."),
+ cor_row("pl_orbeccen","pl_orbper",FALSE,TRUE,"Eccentricity - orbital period"),
+ cor_row("pl_orbeccen","pl_bmasse",FALSE,TRUE,"Eccentricity - planet mass"),
+ cor_row("sy_dist","pl_rade",TRUE,TRUE,"System distance - planet radius")) %>%
+ mutate(spearman_p_holm = p.adjust(spearman_p, "holm"), pearson_p_holm = p.adjust(pearson_p, "holm"))
+savetab(cor_tab, "T07_correlations")
+kable(cor_tab %>% mutate(across(where(is.numeric), ~signif(.x,3))), caption="Table 7. Spearman and Pearson (log10) correlations. *Pairs marked * are mathematically linked by definition or by physical formulae, so they are not independent discoveries.")
+
+
+```
+```{r}
+
+## ----cor-by-method------------------------------------------------------------
+# Mass-radius association within each discovery method (methods with >= 5 planets having both values)
+mr_method <- d %>% drop_na(pl_bmasse, pl_rade) %>% group_by(discoverymethod) %>% filter(n() >= 5) %>%
+  summarise(N = n(), spearman_rho = cor(pl_bmasse, pl_rade, method = "spearman"), r2_log_log = cor(log10(pl_bmasse), log10(pl_rade))^2, .groups = "drop") %>% arrange(desc(N))
+savetab(mr_method, "T07b_mass_radius_by_method")
+kable(mr_method %>% mutate(across(where(is.numeric), ~round(.x, 3))), caption = "Table 7b. Mass-radius association within each discovery method")
+
+
+
+```
+```{r}
+## ----cor-matrix, fig.width=8, fig.height=8------------------------------------
+cm_vars <- c("pl_rade","pl_bmasse","pl_dens","pl_orbper","pl_orbsmax","pl_orbeccen","pl_eqt","pl_insol","st_teff","st_mass","st_rad","st_age")
+rc <- Hmisc::rcorr(as.matrix(d[cm_vars]), type = "spearman")
+savetab(as.data.frame(round(rc$r,3)) %>% rownames_to_column("variable"), "T08_spearman_matrix")
+savetab(as.data.frame(rc$n) %>% rownames_to_column("variable"), "T08b_pairwise_n")
+png("figures/Fig06_correlation_heatmap.png", 2400, 2400, res = 300)
+corrplot(rc$r, method="color", type="lower", addCoef.col="black", number.cex=.6, tl.col="black", tl.cex=.8,
+         p.mat=rc$P, sig.level=.05, insig="blank", diag=FALSE, title="Spearman correlation matrix (pairwise complete)", mar=c(0,0,2,0)); dev.off()
+corrplot(rc$r, method="color", type="lower", addCoef.col="black", number.cex=.6, tl.col="black", tl.cex=.8,
+         p.mat=rc$P, sig.level=.05, insig="blank", diag=FALSE, title="Spearman correlation matrix (pairwise complete)", mar=c(0,0,2,0))
+kable(round(rc$r, 2), caption = "Table 8. Spearman correlation matrix (pairwise-complete observations; pairwise N in tables/T08b)")
+range(rc$n, na.rm=TRUE)
+
+
+
+```
+```{r}
+## ----scatter, fig.width=10, fig.height=9--------------------------------------
+sc <- function(x, y, xl, yl, ttl, col = "method_grp") d %>% drop_na(all_of(c(x,y))) %>%
+  ggplot(aes(.data[[x]], .data[[y]], colour = .data[[col]])) + geom_point(alpha=.35, size=.9) +
+  geom_smooth(aes(group=1), method="lm", colour="black", se=TRUE, linewidth=.7) +
+  labs(x=xl, y=yl, title=ttl, colour="Method") + theme(legend.position="bottom")
+s1 <- sc("log_rade","log_mass","log10 radius (Earth radii)","log10 mass (Earth masses)","(a) Mass versus radius")
+s2 <- sc("log_sma","log_per","log10 semi-major axis (AU)","log10 orbital period (days)","(b) Period versus semi-major axis")
+s3 <- d %>% drop_na(st_teff, pl_eqt) %>% ggplot(aes(st_teff, pl_eqt, colour=method_grp)) + geom_point(alpha=.35,size=.9) + scale_x_log10() + scale_y_log10() +
+  geom_smooth(aes(group=1), method="lm", colour="black", linewidth=.7) + labs(x="Stellar Teff (K, log scale)", y="Planet equilibrium temperature (K, log scale)", title="(c) Equilibrium temperature versus stellar Teff", colour="Method")
+s4 <- d %>% drop_na(st_mass, st_rad) %>% ggplot(aes(st_mass, st_rad)) + geom_point(alpha=.3,size=.9,colour="#2c7fb8") + scale_x_log10() + scale_y_log10() +
+  geom_smooth(method="lm", colour="black", linewidth=.7) + labs(x="Stellar mass (solar masses, log)", y="Stellar radius (solar radii, log)", title="(d) Stellar radius versus mass")
+fig7 <- ((s1 + s2) / (s3 + s4)) + plot_layout(guides = "collect") & theme(legend.position = "bottom"); savefig(fig7, "Fig07_scatterplots", 12, 10); fig7
+
+
+
+```
+
+```{r}
+## ----assumptions--------------------------------------------------------------
+set.seed(2026)
+norm_check <- map_dfr(c("pl_rade","pl_bmasse","pl_orbper","pl_eqt","log_rade","log_mass","log_per"), function(v){
+  x <- na.omit(d[[v]]); xs <- sample(x, min(5000, length(x)))
+  tibble(variable=v, N=length(x), shapiro_W = shapiro.test(xs)$statistic, shapiro_p = shapiro.test(xs)$p.value, skewness=skew(x))})
+savetab(norm_check, "T09_normality_checks"); kable(norm_check %>% mutate(across(where(is.numeric), ~signif(.x,3))), caption="Table 9. Shapiro-Wilk on a random subsample of up to 5,000 values")
+lev <- map_dfr(c("log_rade","log_mass","log_per","pl_eqt","log_sma"), function(v){ x <- d %>% select(g=method_grp, y=all_of(v)) %>% drop_na()
+  r <- car::leveneTest(y ~ g, data = x); tibble(variable=v, F=r$`F value`[1], df1=r$Df[1], df2=r$Df[2], p=r$`Pr(>F)`[1])})
+savetab(lev,"T10_levene"); kable(lev %>% mutate(across(where(is.numeric), ~signif(.x,3))), caption="Table 10. Levene's test of equal variances across discovery-method groups")
+
+
+
+```
+```{r}
+## ----chisq--------------------------------------------------------------------
+cramers <- function(tab){ chi <- suppressWarnings(chisq.test(tab, correct=FALSE))$statistic; sqrt(unname(chi)/(sum(tab)*(min(dim(tab))-1))) }
+cat_test <- function(tab, label){
+  ct <- suppressWarnings(chisq.test(tab)); exp_small <- sum(ct$expected < 5); pct_small <- round(100*exp_small/length(ct$expected),1)
+  set.seed(2026); mc <- chisq.test(tab, simulate.p.value=TRUE, B=20000)
+  fe <- tryCatch(fisher.test(tab, simulate.p.value = nrow(tab)*ncol(tab) > 6, B = 20000), error=function(e) NULL)
+  tibble(test=label, N=sum(tab), table_dim=paste(dim(tab), collapse="x"), chi_sq=unname(ct$statistic), df=unname(ct$parameter), p_asymptotic=ct$p.value,
+         cells_expected_lt5=exp_small, pct_cells_lt5=pct_small, p_monte_carlo=mc$p.value, p_fisher=if(is.null(fe)) NA else fe$p.value, cramers_V=cramers(tab)) }
+d_cat <- d %>% mutate(locale_f = factor(disc_locale))
+tab_ml <- table(d_cat$method_grp, d_cat$locale_f)            # method x locale (6 NA locale rows excluded)
+tab_mf <- table(d$method_grp, d$controv)                     # method x controversy flag
+tab_lf <- table(d_cat$locale_f, d_cat$controv)               # locale x controversy flag
+chi_res <- bind_rows(cat_test(tab_ml,"Discovery method x locale"), cat_test(tab_mf,"Discovery method x controversy flag"), cat_test(tab_lf,"Locale x controversy flag")) %>%
+  mutate(p_holm_primary = p.adjust(ifelse(cells_expected_lt5>0 & !is.na(p_fisher), p_fisher, p_asymptotic), "holm"))
+savetab(chi_res, "T11_chisq_fisher"); kable(chi_res %>% mutate(across(where(is.numeric), ~signif(.x,3))), caption="Table 11. Tests of independence between categorical variables")
+kable(addmargins(tab_ml), caption="Table 11a. Contingency table: method group x locale (observed)")
+kable(round(chisq.test(tab_ml)$expected,1), caption="Table 11b. Expected counts: method group x locale")
+kable(addmargins(tab_mf), caption="Table 11c. Contingency table: method group x controversy flag (6 NA flags excluded)")
+kable(round(chisq.test(tab_mf)$expected,2), caption="Table 11d. Expected counts: method group x controversy flag")
+kable(addmargins(tab_lf), caption="Table 11e. Locale x controversy flag")
+# 2 x 2 Fisher: Radial Velocity vs Transit and controversy flag
+t22 <- table(factor(d$method_grp[d$method_grp %in% c("Transit","Radial Velocity")], levels=c("Transit","Radial Velocity")), d$controv[d$method_grp %in% c("Transit","Radial Velocity")])
+f22 <- fisher.test(t22); f22; savetab(tibble(odds_ratio=f22$estimate, ci_low=f22$conf.int[1], ci_high=f22$conf.int[2], p=f22$p.value), "T11f_fisher_2x2_RV_vs_Transit")
+
+
+
+```
+
+```{r}
+## ----mw-----------------------------------------------------------------------
+mw_one <- function(data, y, g, label){
+  x <- data %>% select(y = all_of(y), g = all_of(g)) %>% drop_na()
+  wt <- wilcox.test(y ~ g, data = x, exact = FALSE, conf.int = FALSE); rb <- effectsize::rank_biserial(y ~ g, data = x)
+  s <- x %>% group_by(g) %>% summarise(n=n(), median=median(y), Q1=quantile(y,.25), Q3=quantile(y,.75), .groups="drop")
+  tibble(comparison=label, variable=y, group1=as.character(s$g[1]), n1=s$n[1], median1=s$median[1], IQR1=paste0(signif(s$Q1[1],3),"-",signif(s$Q3[1],3)),
+         group2=as.character(s$g[2]), n2=s$n[2], median2=s$median[2], IQR2=paste0(signif(s$Q1[2],3),"-",signif(s$Q3[2],3)),
+         U=unname(wt$statistic), p=wt$p.value, rank_biserial=rb$r_rank_biserial, rb_low=rb$CI_low, rb_high=rb$CI_high) }
+mw_vars <- c("pl_rade","pl_bmasse","pl_orbper","pl_eqt","pl_orbsmax","st_teff","st_mass","st_age")
+mw_flag <- map_dfr(mw_vars, ~mw_one(d, .x, "controv", "Controversial vs not")) %>% mutate(p_holm = p.adjust(p,"holm"))
+d_gs <- d %>% filter(disc_locale %in% c("Ground","Space"))
+mw_gs <- map_dfr(mw_vars, ~mw_one(d_gs, .x, "disc_locale", "Ground vs Space")) %>% mutate(p_holm = p.adjust(p,"holm"))
+mw_all <- bind_rows(mw_flag, mw_gs); savetab(mw_all, "T12_mann_whitney")
+kable(mw_all %>% select(comparison, variable, group1, n1, median1, IQR1, group2, n2, median2, IQR2, U, p_holm, rank_biserial) %>% mutate(across(where(is.numeric), ~signif(.x,3))), caption="Table 12. Mann-Whitney U tests (Holm-adjusted across the 8 variables within each comparison)")
+
+
+```
+```{r}
+## ----kw-----------------------------------------------------------------------
+kw_vars <- c("pl_rade","pl_bmasse","pl_orbper","pl_eqt","pl_orbsmax")
+kw_desc <- map_dfr(kw_vars, ~d %>% select(g=method_grp, y=all_of(.x)) %>% drop_na() %>% group_by(g) %>%
+  summarise(variable=.x, n=n(), median=median(y), Q1=quantile(y,.25), Q3=quantile(y,.75), .groups="drop")) %>% rename(method_group=g) %>% select(variable, everything())
+kw_test <- map_dfr(kw_vars, function(v){ x <- d %>% select(g=method_grp, y=all_of(v)) %>% drop_na()
+  k <- rstatix::kruskal_test(y ~ g, data=x); e <- rstatix::kruskal_effsize(y ~ g, data=x)
+  tibble(variable=v, N=k$n, H=k$statistic, df=k$df, p=k$p, epsilon2_H=e$effsize, magnitude=as.character(e$magnitude))}) %>% mutate(p_holm=p.adjust(p,"holm"))
+dunn_all <- map_dfr(kw_vars, function(v){ x <- d %>% select(g=method_grp, y=all_of(v)) %>% drop_na()
+  rstatix::dunn_test(y ~ g, data=x, p.adjust.method="holm") %>% mutate(variable=v) %>% select(variable, everything(), -.y.)})
+savetab(kw_desc,"T13a_kw_group_descriptives"); savetab(kw_test,"T13b_kruskal_wallis"); savetab(dunn_all,"T13c_dunn_posthoc")
+kable(kw_desc %>% mutate(across(where(is.numeric), ~signif(.x,4))), caption="Table 13a. Group sizes, medians and quartiles by discovery method")
+kable(kw_test %>% mutate(across(where(is.numeric), ~signif(.x,3))), caption="Table 13b. Kruskal-Wallis tests (epsilon-squared effect size)")
+kable(dunn_all %>% filter(variable %in% c("pl_rade","pl_orbper")) %>% mutate(across(where(is.numeric), ~signif(.x,3))), caption="Table 13c. Dunn post-hoc tests with Holm adjustment (radius and period shown; all variables in tables/T13c)")
+
+
+
+```
+```{r}
+## ----kw-fig, fig.width=11, fig.height=8---------------------------------------
+kwp <- function(v, lab) d %>% drop_na(all_of(v)) %>% ggplot(aes(reorder(method_grp, .data[[v]], median, na.rm=TRUE), .data[[v]], fill=method_grp)) +
+  geom_boxplot(outlier.size=.5, outlier.alpha=.4, show.legend=FALSE) + scale_y_log10() + coord_flip() + labs(x=NULL, y=lab)
+fig8 <- (kwp("pl_rade","Radius (Earth radii, log)") + kwp("pl_bmasse","Mass (Earth masses, log)")) / (kwp("pl_orbper","Orbital period (days, log)") + kwp("pl_eqt","Equilibrium temp. (K, log)")) +
+  plot_annotation(title="Planetary characteristics by discovery method")
+savefig(fig8,"Fig08_boxplots_by_method",11,8); fig8
+
+
+
+```
+
+```{r}
+## ----flag-fig, fig.width=10, fig.height=4.5-----------------------------------
+fig9 <- d %>% drop_na(controv) %>% select(controv, pl_rade, pl_bmasse, pl_orbper, st_teff) %>% pivot_longer(-controv) %>% drop_na() %>%
+  ggplot(aes(controv, value, fill=controv)) + geom_boxplot(show.legend=FALSE, outlier.size=.5) + scale_y_log10() + facet_wrap(~name, scales="free_y", nrow=1) +
+  labs(x=NULL, y="Value (log10 axis)", title="Controversial versus non-controversial records") + theme(axis.text.x=element_text(angle=20, hjust=1))
+savefig(fig9,"Fig09_flag_comparison",11,4.5); fig9
+
+
+```
+```{r}
+## ----systems------------------------------------------------------------------
+d <- d %>% mutate(pnum_grp = factor(case_when(sy_pnum==1~"1", sy_pnum==2~"2", sy_pnum==3~"3", sy_pnum>=4~"4+"), levels=c("1","2","3","4+")),
+                  snum_grp = factor(if_else(sy_snum==1, "Single star", "Multiple stars"), levels=c("Single star","Multiple stars")))
+sys_vars <- c("pl_rade","pl_bmasse","pl_orbper","pl_orbsmax","pl_eqt","st_teff","st_age")
+sys_desc <- map_dfr(sys_vars, ~d %>% select(g=pnum_grp, y=all_of(.x)) %>% drop_na() %>% group_by(g) %>% summarise(variable=.x, n=n(), median=median(y), Q1=quantile(y,.25), Q3=quantile(y,.75), .groups="drop"))
+sys_kw <- map_dfr(sys_vars, function(v){ x <- d %>% select(g=pnum_grp, y=all_of(v)) %>% drop_na(); k <- rstatix::kruskal_test(y~g, data=x); e <- rstatix::kruskal_effsize(y~g, data=x)
+  rho <- suppressWarnings(cor.test(d$sy_pnum, d[[v]], method="spearman", exact=FALSE))
+  tibble(variable=v, N=k$n, H=k$statistic, df=k$df, p=k$p, epsilon2_H=e$effsize, spearman_rho_pnum=unname(rho$estimate))}) %>% mutate(p_holm=p.adjust(p,"holm"))
+sys_mw <- map_dfr(c("pl_rade","pl_orbper","pl_orbsmax","st_teff","st_mass","sy_dist"), ~mw_one(d, .x, "snum_grp", "Single vs multiple star systems")) %>% mutate(p_holm=p.adjust(p,"holm"))
+savetab(sys_desc,"T14a_system_group_descriptives"); savetab(sys_kw,"T14b_system_kruskal"); savetab(sys_mw,"T14c_system_mann_whitney")
+kable(sys_kw %>% mutate(across(where(is.numeric), ~signif(.x,3))), caption="Table 14b. Kruskal-Wallis across planets-per-system groups (1, 2, 3, 4+)")
+kable(sys_mw %>% select(variable,n1,median1,n2,median2,p_holm,rank_biserial) %>% mutate(across(where(is.numeric), ~signif(.x,3))), caption="Table 14c. Single- versus multiple-star systems (Mann-Whitney)")
+kable(sys_desc %>% filter(variable %in% c("pl_rade","pl_orbper")) %>% mutate(across(where(is.numeric), ~signif(.x,4))), caption="Table 14a. Medians by number of planets in the system")
+fig10 <- d %>% drop_na(pl_rade) %>% ggplot(aes(pnum_grp, pl_rade, fill=pnum_grp)) + geom_boxplot(show.legend=FALSE, outlier.size=.5) + scale_y_log10() +
+  labs(x="Planets in system", y="Planet radius (Earth radii, log)", title="Planet radius by system multiplicity"); savefig(fig10,"Fig10_radius_by_pnum"); fig10
+
+
+```
+
+```{r}
+## ----reg-helpers--------------------------------------------------------------
+reg_summary <- function(m, label){
+  tt <- broom::tidy(m, conf.int = TRUE); rb <- lmtest::coeftest(m, vcov. = car::hccm(m, type = "hc3"))
+  tt$robust_se <- rb[,2]; tt$robust_p <- rb[,4]; g <- broom::glance(m)
+  tt %>% mutate(model = label, n = g$nobs, r2 = g$r.squared, adj_r2 = g$adj.r.squared, F = g$statistic, F_df1 = g$df, F_df2 = g$df.residual, model_p = g$p.value) %>% select(model, everything()) }
+reg_diag <- function(m, label){ set.seed(2026); r <- resid(m); rs <- sample(r, min(5000, length(r))); bp <- lmtest::bptest(m); v <- tryCatch(car::vif(m), error=function(e) NA)
+  cd <- cooks.distance(m)
+  tibble(model=label, n=length(r), breusch_pagan_p=bp$p.value, shapiro_W_resid=shapiro.test(rs)$statistic, shapiro_p=shapiro.test(rs)$p.value,
+         resid_skew=skew(r), resid_kurt=kurt(r), max_vif=if (is.matrix(v)) max(v[,"GVIF^(1/(2*Df))"]^2) else suppressWarnings(max(v)), n_cooks_gt_4n=sum(cd > 4/length(r)), max_cooks=max(cd),
+         RESET_p=lmtest::resettest(m, power=2, type="fitted")$p.value) }
+diag_png <- function(m, name){ png(file.path("figures", paste0(name, ".png")), 2400, 2400, res=300); par(mfrow=c(2,2)); plot(m, which=1:4, cex=.4); dev.off(); par(mfrow=c(2,2)); plot(m, which=1:4, cex=.4); par(mfrow=c(1,1)) }
+
+
+```
+
+```{r}
+## ----m1, fig.width=8, fig.height=8--------------------------------------------
+dm1 <- d %>% drop_na(log_mass, log_rade)
+m1  <- lm(log_mass ~ log_rade, data = dm1)
+m1b <- lm(log_mass ~ log_rade + method_grp, data = dm1)
+r1 <- bind_rows(reg_summary(m1, "M1: log10 mass ~ log10 radius"), reg_summary(m1b, "M1b: + discovery method (ref = Transit)"))
+savetab(r1, "T15_model1_coefficients"); kable(r1 %>% mutate(across(where(is.numeric), ~signif(.x,4))) %>% select(-F_df1, -F_df2), caption = "Table 15. Models 1 and 1b: coefficients, 95% CI, HC3-robust SE and p")
+kable(anova(m1, m1b) %>% broom::tidy() %>% mutate(across(where(is.numeric), ~signif(.x,4))), caption="Table 15b. Nested F-test: does discovery method add explanatory power over radius?")
+diag_png(m1, "Fig11_diagnostics_model1")
+
+
+```
+
+```{r}
+## ----m2, fig.width=8, fig.height=8--------------------------------------------
+dm2 <- d %>% filter(pl_eqt > 0, st_rad > 0) %>% mutate(log_eqt = log10(pl_eqt), log_srad = log10(st_rad)) %>% drop_na(log_eqt, log_teff, log_sma, log_srad)
+m2 <- lm(log_eqt ~ log_teff + log_sma + log_srad, data = dm2)
+r2 <- reg_summary(m2, "M2: log10 Teq ~ log10 Teff + log10 a + log10 R*")
+savetab(r2, "T16_model2_coefficients"); kable(r2 %>% mutate(across(where(is.numeric), ~signif(.x,4))) %>% select(-F_df1, -F_df2), caption="Table 16. Model 2 coefficients (theoretical values: +1, -0.5, +0.5)")
+diag_png(m2, "Fig12_diagnostics_model2")
+
+
+```
+```{r}
+## ----m3, fig.width=8, fig.height=8--------------------------------------------
+dm3 <- d %>% mutate(teff_k = st_teff/1000) %>% drop_na(log_rade, log_per, teff_k, st_age, method_grp)
+m3 <- lm(log_rade ~ log_per + teff_k + st_age + method_grp, data = dm3)
+r3 <- reg_summary(m3, "M3: log10 radius ~ log10 period + Teff(1000 K) + age + method")
+savetab(r3, "T17_model3_coefficients"); kable(r3 %>% mutate(across(where(is.numeric), ~signif(.x,4))) %>% select(-F_df1, -F_df2), caption="Table 17. Model 3 coefficients (reference method = Transit, which is absorbed in the intercept; Microlensing has no complete cases because periods and stellar ages are rarely available for microlensing events)")
+diag_png(m3, "Fig13_diagnostics_model3")
+dg <- bind_rows(reg_diag(m1,"M1"), reg_diag(m1b,"M1b"), reg_diag(m2,"M2"), reg_diag(m3,"M3")); savetab(dg,"T18_regression_diagnostics")
+kable(dg %>% mutate(across(where(is.numeric), ~signif(.x,3))), caption="Table 18. Regression diagnostics (Breusch-Pagan, residual normality, VIF, Cook's distance, RESET)")
+kable(tibble(term=names(car::vif(m3)[,1]), GVIF=car::vif(m3)[,1], adj_GVIF=car::vif(m3)[,3]) %>% mutate(across(where(is.numeric), ~round(.x,3))), caption="Table 18b. Variance inflation factors, Model 3")
+
+
+
+```
+
+```{r}
+## ----coef-plot, fig.width=9, fig.height=5-------------------------------------
+cp <- bind_rows(r1 %>% filter(model==r1$model[1]), r2, r3) %>% filter(term != "(Intercept)") %>% mutate(model = str_wrap(str_extract(model, "^M[0-9]"), 8))
+fig14 <- ggplot(cp, aes(estimate, term)) + geom_vline(xintercept=0, linetype=2, colour="grey50") + geom_pointrange(aes(xmin=conf.low, xmax=conf.high), colour="#2c7fb8") +
+  facet_wrap(~model, scales="free", ncol=1) + labs(x="Coefficient (log10 scale for log predictors) with 95% CI", y=NULL, title="Linear-model coefficient plot")
+savefig(fig14,"Fig14_coefficient_plot",9,9); fig14
+
+
+
+```
+```{r}
+## ----logit--------------------------------------------------------------------
+d <- d %>% mutate(method3 = factor(case_when(discoverymethod=="Transit"~"Transit", discoverymethod=="Radial Velocity"~"Radial Velocity", TRUE~"Other methods"), levels=c("Transit","Radial Velocity","Other methods")),
+                  teff_k = st_teff/1000, year_c = disc_year)
+dl <- d %>% drop_na(pl_controv_flag, log_per, teff_k, year_c, method3) %>% mutate(y = as.integer(pl_controv_flag))
+cat("Model sample size:", nrow(dl), " Events (controversial):", sum(dl$y), " Non-events:", sum(dl$y==0), " Events per parameter:", round(sum(dl$y)/5,1), "\n")
+print(table(dl$method3, dl$y))
+crude <- map_dfr(c("log_per","teff_k","year_c","method3"), function(v){ f <- reformulate(v, "y"); m <- glm(f, family=binomial, data=dl)
+  broom::tidy(m, conf.int=TRUE, exponentiate=TRUE) %>% filter(term != "(Intercept)") %>% transmute(term, crude_OR=estimate, crude_low=conf.low, crude_high=conf.high, crude_p=p.value)})
+mlog <- glm(y ~ log_per + teff_k + year_c + method3, family = binomial, data = dl)
+adj <- broom::tidy(mlog, conf.int=TRUE, exponentiate=TRUE) %>% filter(term != "(Intercept)") %>% transmute(term, adj_OR=estimate, adj_low=conf.low, adj_high=conf.high, adj_p=p.value)
+or_tab <- left_join(crude, adj, by="term"); savetab(or_tab, "T19_logistic_odds_ratios")
+kable(or_tab %>% mutate(across(where(is.numeric), ~signif(.x,3))), caption="Table 19. Crude and adjusted odds ratios (reference: Transit; log_per = per 10-fold increase in period; teff_k = per 1000 K; year_c = per year)")
+roc_obj <- pROC::roc(dl$y, fitted(mlog), quiet=TRUE); auc_ci <- pROC::ci.auc(roc_obj)
+# 10-fold cross-validated AUC
+set.seed(2026); fold <- sample(rep(1:10, length.out=nrow(dl))); cvp <- numeric(nrow(dl))
+for (k in 1:10) cvp[fold==k] <- predict(glm(y ~ log_per + teff_k + year_c + method3, family=binomial, data=dl[fold!=k,]), newdata=dl[fold==k,], type="response")
+cv_auc <- pROC::auc(pROC::roc(dl$y, cvp, quiet=TRUE))
+perf <- tibble(n=nrow(dl), events=sum(dl$y), apparent_AUC=as.numeric(auc_ci[2]), AUC_low=auc_ci[1], AUC_high=auc_ci[3], cv10_AUC=as.numeric(cv_auc),
+               null_deviance=mlog$null.deviance, residual_deviance=mlog$deviance, LR_chisq=mlog$null.deviance-mlog$deviance, LR_df=mlog$df.null-mlog$df.residual,
+               LR_p=pchisq(mlog$null.deviance-mlog$deviance, mlog$df.null-mlog$df.residual, lower.tail=FALSE), McFadden_R2=1-mlog$deviance/mlog$null.deviance,
+               max_vif=max(car::vif(mlog)[,"GVIF^(1/(2*Df))"]^2))
+savetab(perf,"T19b_logistic_performance"); kable(perf %>% mutate(across(where(is.numeric), ~signif(.x,3))), caption="Table 19b. Logistic model performance (AUC apparent and 10-fold cross-validated)")
+
+
+
+```
+```{r}
+## ----forest, fig.width=8, fig.height=4.5--------------------------------------
+lab <- c(log_per="Orbital period (per 10-fold increase)", teff_k="Stellar Teff (per 1000 K)", year_c="Discovery year (per year)",
+         `method3Radial Velocity`="Radial Velocity (vs Transit)", `method3Other methods`="Other methods (vs Transit)")
+fp <- adj %>% mutate(label = factor(lab[term], levels = rev(lab)))
+fig15 <- ggplot(fp, aes(adj_OR, label)) + geom_vline(xintercept=1, linetype=2, colour="grey50") + geom_pointrange(aes(xmin=adj_low, xmax=adj_high), colour="#08519c") +
+  geom_text(aes(label=sprintf("%.2f (%.2f-%.2f)", adj_OR, adj_low, adj_high)), vjust=-1, size=3) + scale_x_log10() +
+  labs(x="Adjusted odds ratio (log scale) with 95% CI", y=NULL, title="Adjusted odds of a controversial record")
+savefig(fig15,"Fig15_forest_plot",9,4.5); fig15
+png("figures/Fig16_ROC.png", 1800, 1800, res=300); plot(roc_obj, print.auc=TRUE, main="ROC curve: controversy-flag model (apparent)"); invisible(dev.off())
+plot(roc_obj, print.auc=TRUE, main="ROC curve: controversy-flag model (apparent)")
+
+```
+```{r}
+## ----trends, fig.width=10, fig.height=8---------------------------------------
+yr <- d %>% count(disc_year) %>% mutate(pct = 100*n/sum(n), cumulative = cumsum(n), cum_pct = 100*cumulative/sum(n))
+peak <- yr %>% slice_max(n, n=1)
+fig17a <- ggplot(yr, aes(disc_year, n)) + geom_col(fill="#2c7fb8") + labs(x="Discovery year", y="Planets discovered", title="(a) Annual discoveries")
+fig17b <- ggplot(yr, aes(disc_year, cumulative)) + geom_line(colour="#08519c", linewidth=1) + geom_point(size=1.2) + labs(x="Discovery year", y="Cumulative planets", title="(b) Cumulative discoveries")
+fig17 <- fig17a / fig17b; savefig(fig17, "Fig17_annual_cumulative", 10, 8); fig17
+cat("Peak year:", peak$disc_year, "with", peak$n, "planets (", round(peak$pct,1), "%).  Year 2026 count (year in progress):", yr$n[yr$disc_year==2026], "\n")
+
+
+```
+```{r}
+## ----trend-method, fig.width=10, fig.height=8---------------------------------
+ym <- d %>% count(disc_year, method_grp)
+fig18a <- ggplot(ym, aes(disc_year, n, fill=method_grp)) + geom_col() + labs(x="Discovery year", y="Planets", fill="Method", title="(a) Discoveries per year by method")
+fig18b <- d %>% filter(disc_locale %in% c("Ground","Space")) %>% count(disc_year, disc_locale) %>% group_by(disc_year) %>% mutate(share = 100*n/sum(n)) %>%
+  ggplot(aes(disc_year, share, colour=disc_locale)) + geom_line(linewidth=1) + geom_point() + labs(x="Discovery year", y="Share of the year's discoveries (%)", colour="Locale", title="(b) Ground- versus space-based share")
+fig18 <- fig18a / fig18b; savefig(fig18, "Fig18_trend_by_method_locale", 10, 8); fig18
+ym_tab <- ym %>% pivot_wider(names_from=method_grp, values_from=n, values_fill=0); savetab(ym_tab, "T22_year_by_method"); savetab(yr, "T22b_annual_cumulative")
+fac_top <- d %>% count(disc_facility, sort=TRUE) %>% slice_head(n=10) %>% mutate(pct=round(100*n/nrow(d),2)); savetab(fac_top, "T22c_top_facilities"); kable(fac_top, caption="Table 22. Ten most productive discovery facilities")
+fig19 <- fac_top %>% ggplot(aes(reorder(disc_facility, n), n)) + geom_col(fill="#41b6c4") + coord_flip() + labs(x=NULL, y="Planets", title="Top 10 discovery facilities"); savefig(fig19,"Fig19_top_facilities",9,5); fig19
+
+
+```
+```{r}
+## ----eras, fig.width=10, fig.height=4.5---------------------------------------
+d <- d %>% mutate(era = cut(disc_year, c(1991, 2013, 2019, 2026), labels = c("1992-2013","2014-2019","2020-2026")))
+era_vars <- c("pl_rade","pl_bmasse","pl_orbper","pl_eqt","sy_dist")
+era_desc <- map_dfr(era_vars, ~d %>% select(g=era, y=all_of(.x)) %>% drop_na() %>% group_by(g) %>% summarise(variable=.x, n=n(), median=median(y), Q1=quantile(y,.25), Q3=quantile(y,.75), .groups="drop"))
+era_kw <- map_dfr(era_vars, function(v){ x <- d %>% select(g=era, y=all_of(v)) %>% drop_na(); k <- rstatix::kruskal_test(y~g, data=x); e <- rstatix::kruskal_effsize(y~g, data=x)
+  r <- suppressWarnings(cor.test(d$disc_year, d[[v]], method="spearman", exact=FALSE)); tibble(variable=v, N=k$n, H=k$statistic, df=k$df, p=k$p, epsilon2_H=e$effsize, spearman_rho_year=unname(r$estimate))}) %>% mutate(p_holm=p.adjust(p,"holm"))
+era_n <- d %>% count(era); savetab(era_desc,"T23a_era_descriptives"); savetab(era_kw,"T23b_era_kruskal")
+kable(era_n, caption="Table 23a. Planets per discovery era"); kable(era_desc %>% mutate(across(where(is.numeric), ~signif(.x,4))), caption="Table 23b. Medians by discovery era")
+kable(era_kw %>% mutate(across(where(is.numeric), ~signif(.x,3))), caption="Table 23c. Kruskal-Wallis across eras and Spearman correlation with discovery year")
+dunn_era <- rstatix::dunn_test(pl_rade ~ era, data = d %>% drop_na(pl_rade), p.adjust.method="holm"); kable(dunn_era %>% select(group1,group2,n1,n2,statistic,p.adj) %>% mutate(across(where(is.numeric), ~signif(.x,3))), caption="Table 23d. Dunn post-hoc (Holm) for planet radius across eras")
+fig20 <- d %>% drop_na(pl_rade) %>% ggplot(aes(era, pl_rade, fill=era)) + geom_boxplot(show.legend=FALSE, outlier.size=.5) + scale_y_log10() + labs(x="Discovery era", y="Planet radius (Earth radii, log)", title="Planet radius by discovery era"); savefig(fig20,"Fig20_radius_by_era",8,4.5); fig20
+
+
+
+```
+
+```{r}
+## ----sens-flag----------------------------------------------------------------
+d0 <- d %>% filter(pl_controv_flag == 0)
+cat("All records:", nrow(d), "| flag = 0:", nrow(d0), "| flag = 1:", sum(d$pl_controv_flag==1, na.rm=TRUE), "| flag missing:", sum(is.na(d$pl_controv_flag)), "\n")
+sens_med <- map_dfr(c("pl_rade","pl_bmasse","pl_orbper","pl_orbsmax","pl_eqt","st_teff","st_mass"), ~tibble(variable=.x, N_all=sum(!is.na(d[[.x]])), median_all=median(d[[.x]],na.rm=TRUE), N_flag0=sum(!is.na(d0[[.x]])), median_flag0=median(d0[[.x]],na.rm=TRUE),
+   pct_change_median = 100*(median_flag0-median_all)/median_all))
+sens_cor <- map_dfr(list(c("pl_bmasse","pl_rade"), c("pl_orbper","pl_orbsmax"), c("st_teff","pl_eqt"), c("st_mass","st_rad"), c("pl_orbeccen","pl_bmasse"), c("st_age","pl_rade")), function(p){
+  a <- suppressWarnings(cor.test(d[[p[1]]], d[[p[2]]], method="spearman", exact=FALSE)); b <- suppressWarnings(cor.test(d0[[p[1]]], d0[[p[2]]], method="spearman", exact=FALSE))
+  tibble(pair=paste(p, collapse=" ~ "), rho_all=unname(a$estimate), rho_flag0=unname(b$estimate), difference=rho_flag0-rho_all)})
+sens_kw <- map_dfr(c("pl_rade","pl_bmasse","pl_orbper","pl_eqt","pl_orbsmax"), function(v){ f <- function(dd){ x <- dd %>% select(g=method_grp, y=all_of(v)) %>% drop_na(); rstatix::kruskal_effsize(y~g, data=x)$effsize }
+  tibble(variable=v, epsilon2_all=f(d), epsilon2_flag0=f(d0))})
+m1_0 <- lm(log_mass ~ log_rade, data = d0); sens_m1 <- tibble(model="M1 slope", all=coef(m1)[2], flag0=coef(m1_0)[2], n_all=nobs(m1), n_flag0=nobs(m1_0))
+savetab(sens_med,"T24a_sens_medians"); savetab(sens_cor,"T24b_sens_correlations"); savetab(sens_kw,"T24c_sens_kruskal"); savetab(sens_m1,"T24d_sens_M1")
+kable(sens_med %>% mutate(across(where(is.numeric), ~signif(.x,4))), caption="Table 24a. Medians: all records vs controversial records removed")
+kable(sens_cor %>% mutate(across(where(is.numeric), ~round(.x,4))), caption="Table 24b. Spearman correlations: all vs flag = 0")
+kable(sens_kw %>% mutate(across(where(is.numeric), ~round(.x,4))), caption="Table 24c. Kruskal-Wallis effect size by method: all vs flag = 0")
+kable(sens_m1 %>% mutate(across(where(is.numeric), ~signif(.x,4))), caption="Table 24d. Model 1 radius slope: all vs flag = 0")
+
+
+```
+```{r}
+## ----sens-outlier-------------------------------------------------------------
+dens_flag <- d %>% filter(pl_dens > 22.6); cat("Records with density > 22.6 g/cm3:", nrow(dens_flag), "\n"); savetab(dens_flag %>% select(pl_name, discoverymethod, pl_dens, pl_rade, pl_bmasse), "T25_implausible_density_records")
+d_nodens <- d %>% filter(is.na(pl_dens) | pl_dens <= 22.6)
+m1_nd <- lm(log_mass ~ log_rade, data = d_nodens)
+rawp <- function(dd, a, b){ x <- dd %>% select(all_of(c(a,b))) %>% drop_na(); cor(x[[1]], x[[2]]) }
+fence <- function(x){ q <- quantile(x, c(.25,.75), na.rm=TRUE); i <- diff(q); x >= q[1]-1.5*i & x <= q[2]+1.5*i }
+d_trim <- d %>% filter(fence(pl_bmasse) | is.na(pl_bmasse)) %>% filter(fence(pl_rade) | is.na(pl_rade))
+d_trim2 <- d %>% filter(fence(pl_orbper) | is.na(pl_orbper)) %>% filter(fence(pl_orbsmax) | is.na(pl_orbsmax))
+sens_out <- tribble(~analysis, ~full_data, ~excluding_extremes, ~n_full, ~n_excl,
+  "M1 slope (log mass ~ log radius), excluding density > 22.6", coef(m1)[2], coef(m1_nd)[2], nobs(m1), nobs(m1_nd),
+  "Spearman rho mass-radius, IQR-fence trimmed (raw scale)", suppressWarnings(cor(d$pl_bmasse, d$pl_rade, use="complete.obs", method="spearman")), suppressWarnings(cor(d_trim$pl_bmasse, d_trim$pl_rade, use="complete.obs", method="spearman")), sum(complete.cases(d[c("pl_bmasse","pl_rade")])), sum(complete.cases(d_trim[c("pl_bmasse","pl_rade")])),
+  "Pearson r mass-radius, raw scale, IQR-fence trimmed", rawp(d,"pl_bmasse","pl_rade"), rawp(d_trim,"pl_bmasse","pl_rade"), sum(complete.cases(d[c("pl_bmasse","pl_rade")])), sum(complete.cases(d_trim[c("pl_bmasse","pl_rade")])),
+  "Pearson r period-semi-major axis, raw scale, IQR-fence trimmed", rawp(d,"pl_orbper","pl_orbsmax"), rawp(d_trim2,"pl_orbper","pl_orbsmax"), sum(complete.cases(d[c("pl_orbper","pl_orbsmax")])), sum(complete.cases(d_trim2[c("pl_orbper","pl_orbsmax")])),
+  "Spearman rho period-semi-major axis, IQR-fence trimmed", suppressWarnings(cor(d$pl_orbper, d$pl_orbsmax, use="complete.obs", method="spearman")), suppressWarnings(cor(d_trim2$pl_orbper, d_trim2$pl_orbsmax, use="complete.obs", method="spearman")), sum(complete.cases(d[c("pl_orbper","pl_orbsmax")])), sum(complete.cases(d_trim2[c("pl_orbper","pl_orbsmax")])))
+savetab(sens_out, "T25b_sensitivity_extremes"); kable(sens_out %>% mutate(across(where(is.numeric), ~signif(.x,4))), caption="Table 25. Sensitivity of key results to extreme observations")
+
+
+```
+```{r}
+## ----session------------------------------------------------------------------
+sessionInfo()
+
+```
+
+```{r}
+## ----key-findings-------------------------------------------------------------
+key <- tribble(~RQ, ~Finding, ~Evidence,
+ "RQ1", "Radius, mass and period are strongly right-skewed; typical planet is small and short-period", paste0("medians: radius ", fn(desc_tab$median[1]), " R_E, mass ", fn(desc_tab$median[2]), " M_E, period ", fn(desc_tab$median[4]), " d"),
+ "RQ2", "Planetary variables are strongly interrelated (partly by definition)", paste0("Spearman mass-radius rho = ", fn(cor_tab$spearman_rho[1],3), "; period-semi-major axis rho = ", fn(cor_tab$spearman_rho[3],3)),
+ "RQ3", "Host-star properties are only weakly related to planet properties; stellar age shows no association", paste0("Teff-planet radius rho = ", fn(cor_tab$spearman_rho[8],3), "; age-radius rho = ", fn(cor_tab$spearman_rho[11],3), "; Model 3 R2 = ", fn(summary(m3)$r.squared,3)),
+ "RQ4", "All characteristics differ across discovery methods (large effects)", paste0("Kruskal-Wallis epsilon2 = ", fn(min(kw_test$epsilon2_H),2), " to ", fn(max(kw_test$epsilon2_H),2)),
+ "RQ4", "Method is associated with locale and with controversy", paste0("Cramer's V = ", fn(chi_res$cramers_V[1],2), " (locale), ", fn(chi_res$cramers_V[2],2), " (flag)"),
+ "RQ5", "Discoveries are dominated by Kepler-era batches; planet size and distance of new discoveries shift by era", paste0("peak year ", peak$disc_year, " (", peak$n, " planets); radius epsilon2 across eras = ", fn(era_kw$epsilon2_H[1],3)),
+ "RQ6", "Planets in richer systems are modestly smaller; multi-star systems are nearer and host larger planets (method-driven)", paste0("pnum-radius rho = ", fn(sys_kw$spearman_rho_pnum[1],2)),
+ "Sensitivity", "Findings are insensitive to controversial records", paste0("max |median change| = ", fn(max(abs(sens_med$pct_change_median)),1), "%; max |change in rho| = ", fn(max(abs(sens_cor$difference)),3)))
+savetab(key, "T26_key_findings"); kable(key, caption = "Table 26. Key quantitative findings (values generated from the analysis above)")
+
+
+```
+
