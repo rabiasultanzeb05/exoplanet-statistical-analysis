@@ -1,4 +1,6 @@
-# Exoplanet Statistical Analysis: Exploring Planetary Characteristics and Host Stars
+<p align="center">
+  <img src="Exoplanet_Statistics_Presentation.jpg" width="100%">
+</p>
 
 ### An End-to-End Statistical Research Project Using NASA Exoplanet Archive Data
 
